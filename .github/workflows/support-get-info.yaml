@@ -29,35 +29,67 @@ jobs:
     steps:
       - name: Determine if comment is needed
         id: check_comment
-        uses: actions/github-script@v6
+        uses: actions/github-script@v7
         with:
           github-token: ${{ github.token }}
           script: |
-            let shouldComment = false;
+            // Anyone in the repo's org is "internal"; everyone else is external.
+            // author_association is on both issue and PR payloads, so no API call needed.
+            const INTERNAL_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+
+            // Everyone (internal + external) gets a triage card. Only external authors
+            // additionally get a comment on their issue/PR and a Slack notification.
+            let shouldTriage = false;
+            let isExternal = false;
             let isIssue = false;
-            
-            // For issues, always comment
+            // The GraphQL node ID of the issue/PR, needed by the comment workflow to add
+            // it to the triage project board. It is already present in the event payload,
+            // so no API call is required here.
+            let contentId = '';
+
             if (context.payload.issue) {
-              shouldComment = true;
+              shouldTriage = true;
               isIssue = true;
+              contentId = context.payload.issue.node_id;
+              isExternal = !INTERNAL_ASSOCIATIONS.includes(context.payload.issue.author_association);
             }
-            // For PRs, only comment if from a fork
             else if (context.payload.pull_request) {
-              shouldComment = context.payload.pull_request.head.repo.fork === true;
+              shouldTriage = true;
+              contentId = context.payload.pull_request.node_id;
+              isExternal = !INTERNAL_ASSOCIATIONS.includes(context.payload.pull_request.author_association);
             }
-            
+
             core.setOutput('is_issue', isIssue.toString());
-            core.setOutput('should_comment', shouldComment.toString());
+            core.setOutput('should_triage', shouldTriage.toString());
+            core.setOutput('is_external', isExternal.toString());
             core.setOutput('issue_number', context.issue.number);
             core.setOutput('type', isIssue ? "issue" : "pull request");
+            core.setOutput('content_id', contentId);
+            // Capture the source owner/repo here. Under workflow_run, the comment job's
+            // own context points at the .github repo, not the repo the event came from.
+            core.setOutput('owner', context.repo.owner);
+            core.setOutput('repo', context.repo.repo);
 
       - name: Set Artifacts For Comment Workflow
+        env:
+          ISSUE_NUMBER: ${{ steps.check_comment.outputs.issue_number }}
+          IS_ISSUE: ${{ steps.check_comment.outputs.is_issue }}
+          SHOULD_TRIAGE: ${{ steps.check_comment.outputs.should_triage }}
+          IS_EXTERNAL: ${{ steps.check_comment.outputs.is_external }}
+          TYPE: ${{ steps.check_comment.outputs.type }}
+          CONTENT_ID: ${{ steps.check_comment.outputs.content_id }}
+          OWNER: ${{ steps.check_comment.outputs.owner }}
+          REPO: ${{ steps.check_comment.outputs.repo }}
         run: |
           mkdir -p ./artifacts
-          echo -n "${{ steps.check_comment.outputs.issue_number }}" > ./artifacts/issue_number
-          echo -n "${{ steps.check_comment.outputs.is_issue }}" > ./artifacts/is_issue
-          echo -n "${{ steps.check_comment.outputs.should_comment }}" > ./artifacts/should_comment
-          echo -n "${{ steps.check_comment.outputs.type }}" > ./artifacts/type
+          printf '%s' "$ISSUE_NUMBER" > ./artifacts/issue_number
+          printf '%s' "$IS_ISSUE" > ./artifacts/is_issue
+          printf '%s' "$SHOULD_TRIAGE" > ./artifacts/should_triage
+          printf '%s' "$IS_EXTERNAL" > ./artifacts/is_external
+          printf '%s' "$TYPE" > ./artifacts/type
+          printf '%s' "$CONTENT_ID" > ./artifacts/content_id
+          printf '%s' "$OWNER" > ./artifacts/owner
+          printf '%s' "$REPO" > ./artifacts/repo
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
