@@ -19,6 +19,7 @@ name: "Support: Comment"
 #     uses: spacelift-io/.github/.github/workflows/support-comment.yaml@main
 #     secrets:
 #       slack_webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+#       triage_project_token: ${{ secrets.TRIAGE_PROJECT_TOKEN }}
 
 on:
   workflow_call:
@@ -26,19 +27,24 @@ on:
       slack_webhook_url:
         required: true
         description: "Webhook URL to send slack messages for notifications of issues and pull requests."
+      triage_project_token:
+        required: true
+        description: "Classic PAT (repo + project scopes) used to add the issue/PR to the cross-org Spacelift Triage Board."
 
 jobs:
   add-comment:
     runs-on: ubuntu-latest
     steps:
       - name: Download Artifacts From Secure Workflow
-        uses: actions/github-script@v6
+        uses: actions/github-script@v7
+        env:
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
         with:
           script: |
             let artifacts = await github.rest.actions.listWorkflowRunArtifacts({
                owner: context.repo.owner,
                repo: context.repo.repo,
-               run_id: ${{github.event.workflow_run.id }},
+               run_id: Number(process.env.WORKFLOW_RUN_ID),
             });
             let matchArtifact = artifacts.data.artifacts.filter((artifact) => {
               return artifact.name == "artifacts"
@@ -57,57 +63,149 @@ jobs:
 
       - name: Reset Outputs
         id: check_comment
-        uses: actions/github-script@v6
+        uses: actions/github-script@v7
         with:
           github-token: ${{ github.token }}
           script: |
             const fs = require('fs');
-            let isIssue = fs.readFileSync('./support-comment-workflow/is_issue', { encoding: 'utf8', flag: 'r' });
-            let shouldComment = fs.readFileSync('./support-comment-workflow/should_comment', { encoding: 'utf8', flag: 'r' });
-            let issueNumber = fs.readFileSync('./support-comment-workflow/issue_number', { encoding: 'utf8', flag: 'r' });
-            let type = fs.readFileSync('./support-comment-workflow/type', { encoding: 'utf8', flag: 'r' });
-            
-            core.setOutput('is_issue', isIssue);
-            core.setOutput('should_comment', shouldComment);
-            core.setOutput('issue_number', issueNumber);
-            core.setOutput('owner', context.repo.owner);
-            core.setOutput('repo', context.repo.repo);
-            core.setOutput('type', type);
+            const read = (name) =>
+              fs.readFileSync(`./support-comment-workflow/${name}`, { encoding: 'utf8', flag: 'r' }).trim();
+
+            core.setOutput('is_issue', read('is_issue'));
+            core.setOutput('should_triage', read('should_triage'));
+            core.setOutput('is_external', read('is_external'));
+            core.setOutput('issue_number', read('issue_number'));
+            core.setOutput('type', read('type'));
+            core.setOutput('content_id', read('content_id'));
+            // owner/repo come from the artifact (the source repo), not this job's context.
+            core.setOutput('owner', read('owner'));
+            core.setOutput('repo', read('repo'));
 
       - name: Add contact information comment
-        if: steps.check_comment.outputs.should_comment == 'true'
-        uses: actions/github-script@v6
+        if: steps.check_comment.outputs.is_external == 'true'
+        uses: actions/github-script@v7
+        env:
+          OWNER: ${{ steps.check_comment.outputs.owner }}
+          REPO: ${{ steps.check_comment.outputs.repo }}
+          ISSUE_NUMBER: ${{ steps.check_comment.outputs.issue_number }}
+          IS_ISSUE: ${{ steps.check_comment.outputs.is_issue }}
+          TYPE: ${{ steps.check_comment.outputs.type }}
         with:
           github-token: ${{ github.token }}
           script: |
-            const issueNumber = ${{ steps.check_comment.outputs.issue_number }};
-            const repo = context.repo.repo;
-            const owner = context.repo.owner;
-            const isIssue = '${{ steps.check_comment.outputs.is_issue }}' === 'true'
-            
+            const owner = process.env.OWNER;
+            const repo = process.env.REPO;
+            const issueNumber = Number(process.env.ISSUE_NUMBER);
+            const isIssue = process.env.IS_ISSUE === 'true';
+            const type = process.env.TYPE;
+
             let documentationText = '';
             if (isIssue) {
               documentationText = '\nOur [documentation](https://docs.spacelift.io) may contain helpful information related to your issue\n';
             }
-            
+
             const body = `
             # Thank you for your contribution!
-            
-            We've been notified of this ${{ steps.check_comment.outputs.type }} and will review it soon. We appreciate you helping to make Spacelift better!
+
+            We've been notified of this ${type} and will review it soon. We appreciate you helping to make Spacelift better!
             ${documentationText}
             **For Spacelift Customers:**
             - For fastest response, please use your dedicated Slack or Microsoft Teams channel
             - Or email us directly at \`support@spacelift.io\`
             `;
-            
+
             await github.rest.issues.createComment({
               owner: owner,
               repo: repo,
               issue_number: issueNumber,
               body: body
             });
+      - name: Add to triage board
+        if: steps.check_comment.outputs.should_triage == 'true'
+        uses: actions/github-script@v7
+        env:
+          CONTENT_ID: ${{ steps.check_comment.outputs.content_id }}
+        with:
+          # Cross-org classic PAT (repo + project). The default GITHUB_TOKEN cannot write
+          # to a project in another org, so this step must use the dedicated token.
+          github-token: ${{ secrets.triage_project_token }}
+          script: |
+            const contentId = process.env.CONTENT_ID;
+            const PROJECT_ORG = 'spacelift-solutions';
+            const PROJECT_NUMBER = 3;
+            const STATUS_FIELD = 'Status';
+            const TARGET_COLUMN = 'Triage';
+
+            // 1. Resolve the project id, the Status field id, and the Triage option id by
+            //    name at runtime so renames/reordering of columns don't silently break us.
+            const projectQuery = await github.graphql(`
+              query($org: String!, $number: Int!) {
+                organization(login: $org) {
+                  projectV2(number: $number) {
+                    id
+                    fields(first: 50) {
+                      nodes {
+                        ... on ProjectV2SingleSelectField {
+                          id
+                          name
+                          options { id name }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `, { org: PROJECT_ORG, number: PROJECT_NUMBER });
+
+            const project = projectQuery.organization.projectV2;
+            const statusField = project.fields.nodes.find((f) => f && f.name === STATUS_FIELD);
+            if (!statusField) {
+              throw new Error(`Could not find a "${STATUS_FIELD}" single-select field on the project.`);
+            }
+            const triageOption = statusField.options.find((o) => o.name === TARGET_COLUMN);
+            if (!triageOption) {
+              throw new Error(`Could not find a "${TARGET_COLUMN}" option on the "${STATUS_FIELD}" field.`);
+            }
+
+            // 2. Add the issue/PR to the project. addProjectV2ItemById is idempotent:
+            //    re-adding existing content returns the existing item id.
+            const addResult = await github.graphql(`
+              mutation($projectId: ID!, $contentId: ID!) {
+                addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+                  item { id }
+                }
+              }
+            `, { projectId: project.id, contentId });
+
+            const itemId = addResult.addProjectV2ItemById.item.id;
+
+            // 3. Move the item into the Triage column.
+            await github.graphql(`
+              mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+                updateProjectV2ItemFieldValue(input: {
+                  projectId: $projectId,
+                  itemId: $itemId,
+                  fieldId: $fieldId,
+                  value: { singleSelectOptionId: $optionId }
+                }) {
+                  projectV2Item { id }
+                }
+              }
+            `, { projectId: project.id, itemId, fieldId: statusField.id, optionId: triageOption.id });
+
+            core.info(`Added ${contentId} to project ${project.id} in the ${TARGET_COLUMN} column.`);
+
       - name: Send Slack Message
-        if: steps.check_comment.outputs.should_comment == 'true'
+        if: steps.check_comment.outputs.is_external == 'true'
+        env:
+          TYPE: ${{ steps.check_comment.outputs.type }}
+          OWNER: ${{ steps.check_comment.outputs.owner }}
+          REPO: ${{ steps.check_comment.outputs.repo }}
+          ISSUE_NUMBER: ${{ steps.check_comment.outputs.issue_number }}
+          SLACK_WEBHOOK_URL: ${{ secrets.slack_webhook_url }}
         run: |
-          message="New ${{ steps.check_comment.outputs.type }} on <https://github.com/${{ steps.check_comment.outputs.owner }}/${{ steps.check_comment.outputs.repo }}/issues/${{ steps.check_comment.outputs.issue_number }}|${{ steps.check_comment.outputs.owner }}/${{ steps.check_comment.outputs.repo }}>."
-          curl -X POST -H 'Content-type: application/json' --data "{\"text\":\"$message\"}" ${{ secrets.slack_webhook_url }}
+          item_url="https://github.com/${OWNER}/${REPO}/issues/${ISSUE_NUMBER}"
+          board_url="https://github.com/orgs/spacelift-solutions/projects/3"
+          message="New ${TYPE} on <${item_url}|${OWNER}/${REPO}>. Added to the <${board_url}|triage board>."
+          payload="$(jq -n --arg text "$message" '{text: $text}')"
+          curl -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
